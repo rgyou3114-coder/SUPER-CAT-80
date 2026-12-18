@@ -1,0 +1,88 @@
+import {test} from 'node:test';import assert from 'node:assert/strict';import {handle,MemoryStore} from './engine.mjs';import {CATALOG} from './catalog.mjs';
+const setup=async(mode='coop',stage='mixed',bossHealth='team')=>{let store=new MemoryStore(),now=1000000;let call=(d)=>handle(d,store,now),next=(dt=140)=>now+=dt;
+let a=(await call({action:'create',name:'A',mode,stage,bossHealth})).body,b=(await call({action:'join',code:a.code,name:'B'})).body;
+let act=(p,action,more={})=>call({code:p.code,id:p.id,token:p.token,action,...more});let mutate=async(fn)=>{let row=await store.load(a.code,now);let r=JSON.parse(row.state);fn(r);await store.save(r,row.rev,now)};
+return {store,call,next,a,b,act,mutate}};
+test('all 3 modes, shared combat, unique colors, private session identifiers',async()=>{for(const mode of ['coop','pvp','survival']){let {a,b,act,next}=await setup(mode);assert.equal((await act(b,'start')).status,403);let s=(await act(a,'start')).body;assert.equal(s.players.length,2);assert.notEqual(s.players[0].color,s.players[1].color);assert.equal(s.players[0].name,'A');assert(!JSON.stringify(s).includes(a.token));assert(!JSON.stringify(s).includes(a.profileToken));let x=s.players[0].x;await act(a,'tick',{dx:1,attack:true});next();s=(await act(a,'tick',{dx:1,attack:true})).body;assert(s.players[0].x>x);assert(s.enemies.length);let v=(await act(b,'tick')).body;assert.equal(v.players[0].x,s.players[0].x);assert.equal(v.code,a.code);assert.equal((await act(b,'leave')).status,200);assert.equal((await act(b,'tick')).status,403)}});
+test('shop, inventory, all 144 gods, cooldown, rank, chat and profile recovery',async()=>{const {store,a,b,act,next,call,mutate}=await setup();let q=store.getProfile(a.profileToken);q.points=20000000;
+assert.equal(CATALOG.divine.length,144);for(let id=0;id<144;id++){let res=await act(a,'buy',{item:'divine',itemId:id});assert.equal(res.status,200)}assert.equal(q.divineOwned.length,144);assert.equal((await act(a,'buy',{item:'divine',itemId:0})).status,400);
+for(let i=0;i<10;i++)assert.equal((await act(a,'equip',{kind:'divine',slot:i,itemId:i})).status,200);
+for(let i=0;i<5;i++)assert.equal((await act(a,'buy',{item:'ability',itemId:i})).status,200);
+for(const kind of ['tech','basic','armor'])assert.equal((await act(a,'buy',{item:'roll',kind})).status,200);
+let item=q.bag.findIndex(v=>v.kind==='tech');assert.equal((await act(a,'equip',{index:item,slot:1})).status,200);assert(q.tech[1]);assert.equal((await act(a,'unequip',{kind:'tech',slot:1})).status,200);
+q.bag.push(...Array.from({length:3},()=>({name:'고양이 털뭉치',kind:'tech'})));assert.equal((await act(a,'merge',{index:q.bag.length-1})).status,200);assert(q.bag.some(v=>v.name==='고양이 털뭉치 ×3'));
+assert.equal((await act(a,'buy',{item:'companion'})).status,200);assert.equal((await act(a,'chat',{text:'안녕 <script>'})).status,200);assert.equal((await act(b,'tick')).body.chat.at(-1).text,'안녕 <script>');assert.equal((await act(a,'chat',{text:'too soon'})).status,429);
+assert.equal((await act(a,'start')).status,200);assert.equal((await act(a,'buy',{item:'atk'})).status,400);next(100);let s=(await act(a,'tick',{commands:['d0','a3']})).body;assert(s.cooldowns[0]>9);assert(s.abilityCD[3]>30);assert(s.allies.length);assert(s.zones.some(z=>z.name==='포도탄'));assert((await call({action:'rank'})).body.ranking.length>=1);
+assert.equal((await act(a,'lobby')).status,200);await act(a,'leave');let c=await call({action:'create',name:'A',mode:'coop',profileToken:a.profileToken});assert.equal(c.body.profile.divineOwned.length,144);assert.equal(c.body.profileToken,a.profileToken);
+});
+test('original enemy roster, patterns and optional original boss health',async()=>{for(const stage of ['chicken','mouse','humans','chickenKing','mouseKing','union','boss:0','boss:1','boss:2','boss:3','boss:4','boss:5','boss:15','all']){let {a,b,act,next,mutate}=await setup('survival',stage,'original');let s=(await act(a,'start')).body;assert(s.enemies.length>0,stage);if(stage==='boss:0')assert.equal(s.enemies[0].max,100000);if(stage==='mouseKing')assert.equal(s.enemies[0].max,3500);await mutate(r=>{for(const p of r.players){p.max=p.hp=1e9;p.guard=1e9}for(const e of r.enemies){e.x=400;e.y=250;e.shoot=0;if(e.kind==='dragon')e.specialNext=0}for(const p of r.players){p.x=490;p.y=250}});
+let effects=0;for(let i=0;i<20;i++){next(200);s=(await act(a,'tick')).body;assert(s.enemies.length>0);assert(s.players.every(p=>Number.isFinite(p.hp)));effects+=s.shots.length+s.zones.length;}assert(effects>0||stage==='humans'||stage==='all',stage)}});
+test('enemy reward and server-owned score',async()=>{let {store,a,act,next,mutate,call}=await setup();await act(a,'start');await mutate(r=>{let p=r.players[0];p.x=480;p.y=250;p.atk=1000;let e=r.enemies[0];e.species=2;e.x=480;e.y=230;e.hp=1;e.kind='normal';e.shoot=999;e.change=999;e.angle=0;});await act(a,'tick',{attack:true,points:1e10});next(140);let s=(await act(a,'tick',{attack:true})).body;assert(s.profile.points>=110);assert(s.profile.points<1000);assert(s.profile.totalKills>=1);assert((await call({action:'rank'})).body.ranking.some(x=>x.totalKills>=1))});
+
+test('single-player purchased levels, items and abilities transfer without importing points',async()=>{
+ const store=new MemoryStore();let now=2000000;const call=(d)=>handle(d,store,now);
+ const singleGrowth={atk:101,speed:12,hp:20,rate:50,dodgeUpgrade:16,points:1e10,owned:[0,3,999],divineOwned:[0,143,999],divineSlots:[0,143,999],gear:{tech:['고양이 털뭉치 ×3','물','불','땅','바람','리퍼','폭탄'],basic:'물기',armor:['나무 신발','나무 흉갑',null,null]},companion:true,summoner:true};
+ const a=(await call({action:'create',mode:'coop',name:'싱글 고양이',singleGrowth})).body;
+ const b=(await call({action:'join',code:a.code,name:'친구',singleGrowth:{atk:11,speed:1,gear:{tech:['고양이 털뭉치']}}})).body;
+ const act=(p,action,more={})=>call({code:a.code,id:p.id,token:p.token,action,...more});
+ let s=(await act(a,'tick')).body;
+ assert.equal(s.growthMode,'single');assert.equal(s.profile.points,100);assert.equal(s.profile.atk,1);
+ assert.deepEqual(s.stats,{attack:111,speed:780,attackRate:60,maxHP:252,dodge:90});
+ assert.deepEqual(s.effective.owned,[0,3]);assert.deepEqual(s.effective.divineSlots.slice(0,3),[0,143,null]);assert.equal(s.effective.armor[1],null);
+ assert.equal(s.effective.tech[0],'고양이 털뭉치 ×3');assert.equal(s.effective.basic,'물기');assert.equal(s.effective.companion,true);assert.equal(s.effective.summoner,true);
+ assert.equal((await act(b,'tick')).body.stats.attack,11);
+ s=(await act(a,'buy',{item:'atk'})).body;assert.equal(s.stats.attack,112);assert.equal(s.profile.points,90);
+ s=(await act(a,'buy',{item:'rate'})).body;assert(Math.abs(s.stats.attackRate-61)<1e-8);assert.equal(s.profile.points,80);
+ s=(await act(a,'growth',{singleGrowth,loadout:'online'})).body;assert.equal(s.effective.basic,'할퀴기');assert.equal(s.effective.tech[0],'고양이 털뭉치');assert.equal(s.stats.attack,102);
+ s=(await act(a,'growth',{singleGrowth,loadout:'single'})).body;assert.equal(s.stats.attack,112);assert.equal(s.profile.points,80);
+ assert.equal((await act(a,'start')).status,200);now+=140;
+ s=(await act(a,'tick',{commands:['a3','d0','d1']})).body;assert(s.abilityCD[3]>30);assert(s.cooldowns[0]>9);assert(s.cooldowns[1]>9);assert(s.allies.some(x=>x.kind==='summoner'));assert(s.allies.some(x=>x.kind==='companion'));
+ assert.equal((await act(a,'growth',{singleGrowth})).status,400);
+ assert.equal((await act(a,'lobby')).body.stats.attack,112);
+ const fair=(await call({action:'create',mode:'pvp',name:'싱글 고양이',profileToken:a.profileToken,growthMode:'online',singleGrowth})).body;
+ const f=(await call({...fair,action:'tick'})).body;assert.equal(f.growthMode,'online');assert.equal(f.stats.attack,2);assert.equal(f.stats.maxHP,100);assert.equal(f.effective.singleApplied,false);assert.equal(f.effective.summoner,false);
+});
+test('extreme imported rates, invalid values and no duplicated growth',async()=>{
+ const store=new MemoryStore();let now=3000000;const call=(d)=>handle(d,store,now);
+ const singleGrowth={atk:1e12,speed:-42,hp:'999999',rate:1000000,dodgeUpgrade:99,owned:[0,5,'1'],gear:{tech:['고양이 털뭉치 ×999','물 ×3','바람','고양이 털뭉치'],armor:['철 흉갑']},divineOwned:[143],divineSlots:[142,143]};
+ const a=(await call({action:'create',name:'A',mode:'survival',singleGrowth})).body;
+ const act=(action,more={})=>call({...a,action,...more});
+ let s=(await act('tick')).body;assert.equal(s.stats.attack,1e6);assert.equal(s.stats.speed,150);assert.equal(s.stats.maxHP,100);assert.equal(s.stats.dodge,90);assert.deepEqual(s.effective.tech.slice(0,4),[null,null,'바람','고양이 털뭉치']);assert.equal(s.stats.attackRate,1000010);assert.equal(s.effective.divineSlots[0],null);
+ s=(await act('growth',{singleGrowth})).body;assert.equal(s.stats.attack,1e6);
+ await act('start');let row=await store.load(a.code,now),r=JSON.parse(row.state);r.players[0].x=480;r.players[0].y=400;r.enemies[0].x=480;r.enemies[0].y=50;r.enemies[0].change=999;r.enemies[0].angle=0;r.enemies[0].shoot=999;await store.save(r,row.rev,now);
+ await act('tick',{attack:true});now+=100;await act('tick',{attack:true});row=await store.load(a.code,now);r=JSON.parse(row.state);assert(r.shots.length<20);assert(r.shots.some(sh=>!sh.hostile&&sh.damage>1e6));
+});
+
+test('global lobby chat reaches separate rooms and unjoined players without exposing session tokens',async()=>{
+ const store=new MemoryStore();let now=4000000;const call=d=>handle(d,store,now);
+ const a=(await call({action:'globalPoll',name:'A'})).body;
+ const b=(await call({action:'globalPoll',name:'B'})).body;
+ const c=(await call({action:'globalPoll',name:'C'})).body;
+ assert.equal(c.onlineCount,3);assert.deepEqual(c.messages,[]);
+ const ra=(await call({action:'create',mode:'coop',name:'A'})).body;
+ const rb=(await call({action:'create',mode:'survival',name:'B'})).body;
+ assert.notEqual(ra.code,rb.code);
+ const sent=(await call({action:'globalSend',chatToken:a.chatToken,name:'A',text:'전체 채팅 안녕! <script>',revision:a.revision})).body;
+ assert.equal(sent.messages[0].text,'전체 채팅 안녕! <script>');
+ for(const person of [b,c]){let got=(await call({action:'globalPoll',name:person===b?'B':'C',chatToken:person.chatToken,revision:person.revision})).body;assert.equal(got.messages[0].id,sent.messages[0].id);assert.equal(got.onlineCount,3);assert(!JSON.stringify(got).includes(a.chatToken));}
+ const unchanged=(await call({action:'globalPoll',chatToken:b.chatToken,revision:sent.revision})).body;assert.equal(unchanged.messages,undefined);
+ const room=(await call({action:'chat',code:ra.code,id:ra.id,token:ra.token,text:'private room'})).body;
+ assert.equal(room.chat.at(-1).text,'private room');assert(!room.chat.some(m=>m.text===sent.messages[0].text));
+ assert(!store.globalMessages.some(m=>m.text==='private room'));
+ assert.equal((await call({action:'globalSend',chatToken:a.chatToken,text:'spam'})).status,429);
+ assert.equal((await call({action:'globalSend',chatToken:'invalid-token',text:'spam'})).status,401);
+ assert.equal((await call({action:'globalSend',chatToken:c.chatToken,text:'x'.repeat(141)})).status,400);
+ await call({action:'globalLeave',chatToken:c.chatToken});
+ assert.equal((await call({action:'globalPoll',chatToken:a.chatToken})).body.onlineCount,2);
+ now+=46000;
+ const rejoin=(await call({action:'globalPoll',chatToken:a.chatToken,revision:sent.revision})).body;
+ assert.equal(rejoin.onlineCount,1);assert.notEqual(rejoin.chatToken,a.chatToken);assert.equal(rejoin.messages[0].id,sent.messages[0].id);
+});
+
+test('global chat history bound and cooldown across polling',async()=>{
+ const store=new MemoryStore();let now=8000000;const call=d=>handle(d,store,now);
+ const a=(await call({action:'globalPoll',name:'A'})).body;
+ for(let i=0;i<75;i++){now+=2100;assert.equal((await call({action:'globalSend',chatToken:a.chatToken,text:'메시지 '+i})).status,200)}
+ let latest=(await call({action:'globalPoll',chatToken:a.chatToken})).body;
+ assert.equal(latest.messages.length,60);assert.equal(latest.messages[0].text,'메시지 15');assert.equal(latest.messages.at(-1).text,'메시지 74');
+});
