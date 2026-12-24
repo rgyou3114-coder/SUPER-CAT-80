@@ -1,0 +1,13 @@
+{
+  "name": "super-cat-90-online",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test.mjs",
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "version": "90.0.0"
+}
